@@ -1,0 +1,37 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Camera
+ClassGuid   = {ca3e7ab9-b4c3-4ae6-8251-579ef933890f}
+Provider    = %ManufacturerName%
+DriverVer   = 11/28/2026,1.0.0.0
+CatalogFile = WinQcomCamera.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTARM64
+
+[Standard.NTARM64]
+%DeviceDesc% = WinQcomCamera_Inst, ACPI\SHNG0005
+
+[WinQcomCamera_Inst.NT]
+CopyFiles = WinQcomCamera_Copy
+
+[WinQcomCamera_Copy]
+WinQcomCamera.sys
+
+[WinQcomCamera_Inst.NT.Services]
+AddService = WinQcomCamera, 0x00000002, WinQcomCamera_Service
+
+[WinQcomCamera_Service]
+DisplayName    = %DeviceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\WinQcomCamera.sys
+
+[Strings]
+ManufacturerName = "WinSheng"
+DeviceDesc       = "Qualcomm SM8550 CAMSS Camera (S5KJN1 / OV32D40 / OV02B1B)"
