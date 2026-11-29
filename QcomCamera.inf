@@ -3,15 +3,15 @@ Signature   = "$WINDOWS NT$"
 Class       = Camera
 ClassGuid   = {ca3e7ab9-b4c3-4ae6-8251-579ef933890f}
 Provider    = %ManufacturerName%
-DriverVer   = 11/29/2026,2.0.0.0
-CatalogFile = WinQcomCamera.cat
+DriverVer   = 11/29/2026,4.3.0.0
+CatalogFile = QcomCamera.cat
 PnpLockdown = 1
 
 [SourceDisksNames]
 1 = %ManufacturerName%
 
 [SourceDisksFiles]
-WinQcomCamera.sys = 1
+QcomCamera.sys = 1
 
 [DestinationDirs]
 DefaultDestDir = 13
@@ -20,17 +20,17 @@ DefaultDestDir = 13
 %ManufacturerName% = Standard,NTARM64
 
 [Standard.NTARM64]
-%DeviceDesc% = WinQcomCamera_Inst, ACPI\SHNG0005
+%DeviceDesc% = QcomCamera_Inst, ACPI\SHNG0005
 
-[WinQcomCamera_Inst.NT]
+[QcomCamera_Inst.NT]
 Include   = ks.inf, KSCAPTUR.inf
 Needs     = KS.Registration, KSCAPTUR.Registration.NT
-CopyFiles = WinQcomCamera_Copy
+CopyFiles = QcomCamera_Copy
 
-[WinQcomCamera_Copy]
-WinQcomCamera.sys
+[QcomCamera_Copy]
+QcomCamera.sys
 
-[WinQcomCamera_Inst.NT.Interfaces]
+[QcomCamera_Inst.NT.Interfaces]
 AddInterface = %KSCATEGORY_VIDEO_CAMERA%, %RearRef%,  RearCamera_Iface
 AddInterface = %KSCATEGORY_VIDEO%,        %RearRef%,  RearCamera_Iface
 AddInterface = %KSCATEGORY_CAPTURE%,      %RearRef%,  RearCamera_Iface
@@ -52,15 +52,15 @@ AddReg = FrontCamera_AddReg
 HKR,,CLSID,,%Proxy.CLSID%
 HKR,,FriendlyName,,%FrontFriendlyName%
 
-[WinQcomCamera_Inst.NT.Services]
-AddService = WinQcomCamera, 0x00000002, WinQcomCamera_Service
+[QcomCamera_Inst.NT.Services]
+AddService = QcomCamera, 0x00000002, QcomCamera_Service
 
-[WinQcomCamera_Service]
+[QcomCamera_Service]
 DisplayName   = %DeviceDesc%
 ServiceType   = 1
 StartType     = 3
 ErrorControl  = 1
-ServiceBinary = %13%\WinQcomCamera.sys
+ServiceBinary = %13%\QcomCamera.sys
 
 [Strings]
 ManufacturerName       = "Qualcomm"

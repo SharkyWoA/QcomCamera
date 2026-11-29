@@ -287,7 +287,7 @@ static VOID CamProbeHardware(VOID)
 
     (VOID)RtlStringCbPrintfA(
         logBuf, sizeof(logBuf),
-        "=== WinQcomCamera v4.2.0 (SM8550 Titan780 Real HW MIPI CSI-2 AVStream Rear S5KJN1 + Front OV32D40) ===\r\n"
+        "=== WinQcomCamera v4.3.0 (SM8550 Titan780 Real HW MIPI CSI-2 AVStream Rear S5KJN1 + Front OV32D40) ===\r\n"
         "RPMH_MASK=0x%08x MMCX_HLVL=%u MXC_HLVL=%u\r\n"
         "GCC_BCR=0x%08x GCC_CAM_AHB=0x%08x GCC_CAM_XO=0x%08x GCC_HF_AXI=0x%08x\r\n"
         "TITAN_GDSC=0x%08x TITAN_CFG=0x%08x PLL0_MODE=0x%08x PLL2_MODE=0x%08x CCI_37M5=%u\r\n"
@@ -418,17 +418,23 @@ static NTSTATUS CamPinProcess(PKSPIN Pin)
         BOOLEAN first = (ctx->DeliveredFrames == 0U);
         ctx->DeliveredFrames = curHw;
         if (leading->StreamHeader != NULL) {
-            leading->StreamHeader->DataUsed = CAM_NV12_SIZE;
-            leading->StreamHeader->Duration = CAM_FRAME_INTERVAL;
-            leading->StreamHeader->PresentationTime.Time = (LONGLONG)curHw * CAM_FRAME_INTERVAL;
-            leading->StreamHeader->PresentationTime.Numerator = 1;
-            leading->StreamHeader->PresentationTime.Denominator = 1;
-            leading->StreamHeader->OptionsFlags = KSSTREAM_HEADER_OPTIONSF_SPLICEPOINT |
-                                                  KSSTREAM_HEADER_OPTIONSF_DURATIONVALID |
-                                                  KSSTREAM_HEADER_OPTIONSF_TIMEVALID;
+            PKSSTREAM_HEADER hdr = leading->StreamHeader;
+            hdr->Duration = CAM_FRAME_INTERVAL;
+            hdr->OptionsFlags = KSSTREAM_HEADER_OPTIONSF_SPLICEPOINT |
+                                KSSTREAM_HEADER_OPTIONSF_DURATIONVALID;
+            if (hdr->Size >= sizeof(KSSTREAM_HEADER) + sizeof(KS_FRAME_INFO)) {
+                PKS_FRAME_INFO fi = (PKS_FRAME_INFO)(hdr + 1);
+                fi->ExtendedHeaderSize = sizeof(KS_FRAME_INFO);
+                fi->PictureNumber = (LONGLONG)curHw;
+                fi->DropCount = 0;
+                fi->dwFrameFlags = KS_VIDEO_FLAG_FRAME;
+            }
         }
+        /* NOTE: KsStreamPointerAdvanceOffsetsAndUnlock adds OutUsed to StreamHeader->DataUsed!
+         * Do NOT pre-assign hdr->DataUsed = CAM_NV12_SIZE or DataUsed doubles (> FrameExtent)! */
         KsStreamPointerAdvanceOffsetsAndUnlock(leading, 0, CAM_NV12_SIZE, TRUE);
         if (first) CamLogStreamState("FIRST_MF_FRAME", hw);
+        else if (curHw == 4U) CamLogStreamState("FOURTH_MF_FRAME", hw);
         return STATUS_SUCCESS;
     }
     KsStreamPointerUnlock(leading, FALSE);
