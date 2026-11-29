@@ -3,7 +3,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Camera
 ClassGuid   = {ca3e7ab9-b4c3-4ae6-8251-579ef933890f}
 Provider    = %ManufacturerName%
-DriverVer   = 01/01/2024,1.0.8.0
+DriverVer   = 11/29/2026,2.0.0.0
 CatalogFile = WinQcomCamera.cat
 PnpLockdown = 1
 
@@ -23,21 +23,53 @@ DefaultDestDir = 13
 %DeviceDesc% = WinQcomCamera_Inst, ACPI\SHNG0005
 
 [WinQcomCamera_Inst.NT]
+Include   = ks.inf, KSCAPTUR.inf
+Needs     = KS.Registration, KSCAPTUR.Registration.NT
 CopyFiles = WinQcomCamera_Copy
 
 [WinQcomCamera_Copy]
 WinQcomCamera.sys
 
+[WinQcomCamera_Inst.NT.Interfaces]
+AddInterface = %KSCATEGORY_VIDEO_CAMERA%, %RearRef%,  RearCamera_Iface
+AddInterface = %KSCATEGORY_VIDEO%,        %RearRef%,  RearCamera_Iface
+AddInterface = %KSCATEGORY_CAPTURE%,      %RearRef%,  RearCamera_Iface
+AddInterface = %KSCATEGORY_VIDEO_CAMERA%, %FrontRef%, FrontCamera_Iface
+AddInterface = %KSCATEGORY_VIDEO%,        %FrontRef%, FrontCamera_Iface
+AddInterface = %KSCATEGORY_CAPTURE%,      %FrontRef%, FrontCamera_Iface
+
+[RearCamera_Iface]
+AddReg = RearCamera_AddReg
+
+[RearCamera_AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%RearFriendlyName%
+
+[FrontCamera_Iface]
+AddReg = FrontCamera_AddReg
+
+[FrontCamera_AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%FrontFriendlyName%
+
 [WinQcomCamera_Inst.NT.Services]
 AddService = WinQcomCamera, 0x00000002, WinQcomCamera_Service
 
 [WinQcomCamera_Service]
-DisplayName    = %DeviceDesc%
-ServiceType    = 1
-StartType      = 3
-ErrorControl   = 1
-ServiceBinary  = %13%\WinQcomCamera.sys
+DisplayName   = %DeviceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\WinQcomCamera.sys
 
 [Strings]
-ManufacturerName = "WinSheng"
-DeviceDesc       = "Qualcomm SM8550 CAMSS Camera (S5KJN1 / OV32D40 / OV02B1B)"
+ManufacturerName       = "Qualcomm"
+DeviceDesc             = "Qualcomm SM8550 CAMSS Front & Rear Camera"
+RearFriendlyName       = "Rear Camera (S5KJN1 50MP)"
+FrontFriendlyName      = "Front Camera (OV32D40 32MP)"
+Proxy.CLSID            = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+KSCATEGORY_VIDEO_CAMERA = "{E5323777-F976-4F5B-9B55-B94699C46E44}"
+KSCATEGORY_VIDEO       = "{6994AD05-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_CAPTURE     = "{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
+RearRef                = "{7A4B9011-8550-4C61-8101-53354B4A4E31}"
+FrontRef               = "{7A4B9012-8550-4C61-8102-4F5633324434}"
