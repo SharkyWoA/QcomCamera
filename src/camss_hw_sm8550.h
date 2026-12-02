@@ -828,4 +828,63 @@ static void cam_sm8550_power_and_probe(CAM_SM8550_BRINGUP *st) {
     cam_sm8550_power_and_probe_ex(st, NULL);
 }
 
+static void cam_disable_cbcr(volatile uint8_t *base, uint32_t off) {
+    uint32_t v = cam_rd32(base, off);
+    cam_wr32(base, off, v & ~1U);
+}
+
+/* Put camera sensors into low-power hardware reset (RESET_N LOW) and gate ONLY external
+ * sensor MCLK2/MCLK4 outputs while idle.
+ *
+ * CRITICAL HARDWARE SAFETY:
+ * Do NOT disable CAMCC_CORE_AHB_CBCR / CAMCC_GDSC_CLK_CBCR / CAMCC_SLEEP_CLK_CBCR, park
+ * PLL0/PLL2 while RCGs select them, collapse TITAN_TOP_GDSC, gate GCC_CAM_HF_AXI_CBCR /
+ * GCC_CAM_XO_CBCR, or send unsynchronized APPS_RSC TCS 1 writes during boot/idle — on
+ * SM8550 doing so causes an immediate MMNOC/NoC hardware reset! */
+static void cam_sm8550_power_down(void) {
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    PHYSICAL_ADDRESS pa;
+
+    /* 1. Assert sensor RESET_N LOW (GPIO 118 Rear S5KJN1, GPIO 120 Front OV32D40) */
+    pa.QuadPart = (LONGLONG)SM8550_CAM_PA_TLMM;
+    volatile uint8_t *tlmm = (volatile uint8_t *)MmMapIoSpaceEx(pa, SM8550_CAM_SZ_TLMM, PAGE_READWRITE | PAGE_NOCACHE);
+    if (tlmm) {
+        cam_tlmm_cfg(tlmm, 118U, 0U, 2U, 0U, 1, 0, 0);
+        cam_tlmm_cfg(tlmm, 120U, 0U, 2U, 0U, 1, 0, 0);
+        MmUnmapIoSpace((PVOID)tlmm, SM8550_CAM_SZ_TLMM);
+    }
+
+    /* 2. Gate ONLY the external sensor 24 MHz MCLK branches (MCLK2 & MCLK4) */
+    pa.QuadPart = (LONGLONG)SM8550_CAM_PA_CAMCC;
+    volatile uint8_t *cc = (volatile uint8_t *)MmMapIoSpaceEx(pa, SM8550_CAM_SZ_CAMCC, PAGE_READWRITE | PAGE_NOCACHE);
+    if (cc) {
+        cam_disable_cbcr(cc, CAMCC_MCLK2_CBCR);
+        cam_disable_cbcr(cc, CAMCC_MCLK4_CBCR);
+        MmUnmapIoSpace((PVOID)cc, SM8550_CAM_SZ_CAMCC);
+    }
+}
+
+/* Re-enable sensor MCLK2/MCLK4 and release sensor RESET_N HIGH before streaming starts. */
+static void cam_sm8550_wake_sensors(void) {
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    PHYSICAL_ADDRESS pa;
+
+    pa.QuadPart = (LONGLONG)SM8550_CAM_PA_CAMCC;
+    volatile uint8_t *cc = (volatile uint8_t *)MmMapIoSpaceEx(pa, SM8550_CAM_SZ_CAMCC, PAGE_READWRITE | PAGE_NOCACHE);
+    if (cc) {
+        (void)cam_enable_cbcr(cc, CAMCC_MCLK2_CBCR);
+        (void)cam_enable_cbcr(cc, CAMCC_MCLK4_CBCR);
+        MmUnmapIoSpace((PVOID)cc, SM8550_CAM_SZ_CAMCC);
+    }
+
+    pa.QuadPart = (LONGLONG)SM8550_CAM_PA_TLMM;
+    volatile uint8_t *tlmm = (volatile uint8_t *)MmMapIoSpaceEx(pa, SM8550_CAM_SZ_TLMM, PAGE_READWRITE | PAGE_NOCACHE);
+    if (tlmm) {
+        cam_tlmm_cfg(tlmm, 118U, 0U, 2U, 0U, 1, 1, 0);
+        cam_tlmm_cfg(tlmm, 120U, 0U, 2U, 0U, 1, 1, 0);
+        MmUnmapIoSpace((PVOID)tlmm, SM8550_CAM_SZ_TLMM);
+    }
+    cam_sleep_ms(10U);
+}
+
 #endif /* CAMSS_HW_SM8550_H */

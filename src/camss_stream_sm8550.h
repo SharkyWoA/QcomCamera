@@ -359,7 +359,7 @@ static void cam_stream_hw_stop(CAM_STREAM_HW *hw) {
 static BOOLEAN CamCsidLiteIsr(PKINTERRUPT Interrupt, PVOID ServiceContext) {
     CAM_STREAM_HW *hw = (CAM_STREAM_HW *)ServiceContext;
     UNREFERENCED_PARAMETER(Interrupt);
-    if (!hw || !hw->csid_va) return FALSE;
+    if (!hw || !hw->csid_va || !hw->streaming) return FALSE;
 
     volatile uint8_t *csid = hw->csid_va;
     uint32_t top = cam_rd32(csid, CSID780_TOP_IRQ_STATUS);

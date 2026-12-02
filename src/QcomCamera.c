@@ -54,8 +54,11 @@ static CAM_STREAM_HW      g_CamStream[2]; /* 0 = Rear S5KJN1, 1 = Front OV32D40 
 static NTSTATUS           g_CamIrqConnectSt[2] = { STATUS_NOT_FOUND, STATUS_NOT_FOUND };
 static ULONG              g_CamIrqVec[2] = { 0, 0 };
 static KEVENT             g_CamHwReadyEvt;
+static KMUTEX             g_CamPowerLock;
 static LONG               g_CamHwReadyInit = 0;
 static LONG               g_CamProbeStarted = 0;
+static BOOLEAN            g_CamHwPowered = FALSE;
+static LONG               g_CamActiveStreams = 0;
 
 static VOID CamWriteFileStr(PCWSTR Path, PCSTR Text, BOOLEAN Append)
 {
@@ -84,11 +87,9 @@ static VOID CamWriteFileStr(PCWSTR Path, PCSTR Text, BOOLEAN Append)
 
 static VOID CamAppendCkpt(PCSTR Tag, uint32_t A, uint32_t B)
 {
-    CHAR line[160];
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !Tag) return;
-    if (!NT_SUCCESS(RtlStringCbPrintfA(line, sizeof(line), "[CAM_CKPT] %s a=0x%08x b=0x%08x\r\n", Tag, A, B))) return;
-    CamWriteFileStr(L"\\??\\D:\\WinShengDiag\\cam_ckpt.log", line, TRUE);
-    CamWriteFileStr(L"\\??\\C:\\Users\\Public\\winsheng_cam_ckpt.log", line, TRUE);
+    UNREFERENCED_PARAMETER(Tag);
+    UNREFERENCED_PARAMETER(A);
+    UNREFERENCED_PARAMETER(B);
 }
 
 static VOID CamLogStreamState(PCSTR Ev, CAM_STREAM_HW *hw)
@@ -108,8 +109,63 @@ static VOID CamLogStreamState(PCSTR Ev, CAM_STREAM_HW *hw)
             hw->isr_count, hw->hw_frames, hw->rx_irq_last, hw->rdi_irq_last,
             (uint32_t)hw->dma_pa[0], b0, b1))) {
         CamWriteFileStr(L"\\??\\C:\\Users\\Public\\winsheng_cam_stream.log", line, TRUE);
-        CamWriteFileStr(L"\\??\\D:\\WinShengDiag\\cam_stream.log", line, TRUE);
     }
+}
+
+static VOID CamUnmapStreamingMmio(VOID)
+{
+    for (int i = 0; i < 2; i++) {
+        if (g_CamStream[i].cci_va)    { MmUnmapIoSpace((PVOID)g_CamStream[i].cci_va, SM8550_CAM_SZ_CCI); g_CamStream[i].cci_va = NULL; }
+        if (g_CamStream[i].csiphy_va) { MmUnmapIoSpace((PVOID)g_CamStream[i].csiphy_va, 0x2000U); g_CamStream[i].csiphy_va = NULL; }
+        if (g_CamStream[i].csid_va)   { MmUnmapIoSpace((PVOID)g_CamStream[i].csid_va, 0x1000U); g_CamStream[i].csid_va = NULL; }
+        if (g_CamStream[i].vfe_va)    { MmUnmapIoSpace((PVOID)g_CamStream[i].vfe_va, 0x1800U); g_CamStream[i].vfe_va = NULL; }
+    }
+}
+
+static VOID CamMapStreamingMmio(VOID);
+
+static BOOLEAN CamPowerAcquire(VOID)
+{
+    KeWaitForSingleObject(&g_CamPowerLock, Executive, KernelMode, FALSE, NULL);
+    if (!g_CamHwPowered) {
+        if ((g_CamBringup.camnoc_axi & 0x80000001U) == 1U &&
+            (g_CamBringup.cpas_ahb & 0x80000001U) == 1U) {
+            /* CAMCC/TITAN_TOP stayed live; just re-enable sensor MCLKs & release RESET_N */
+            cam_sm8550_wake_sensors();
+            if (!g_CamStream[0].cci_va) {
+                CamMapStreamingMmio();
+            }
+            g_CamHwPowered = TRUE;
+        } else {
+            cam_sm8550_power_and_probe_ex(&g_CamBringup, NULL);
+            if ((g_CamBringup.camnoc_axi & 0x80000001U) == 1U &&
+                (g_CamBringup.cpas_ahb & 0x80000001U) == 1U) {
+                if (!g_CamStream[0].cci_va) {
+                    CamMapStreamingMmio();
+                }
+                g_CamHwPowered = TRUE;
+            }
+        }
+    }
+    if (g_CamHwPowered) {
+        g_CamActiveStreams++;
+    }
+    BOOLEAN ok = g_CamHwPowered;
+    KeReleaseMutex(&g_CamPowerLock, FALSE);
+    return ok;
+}
+
+static VOID CamPowerRelease(VOID)
+{
+    KeWaitForSingleObject(&g_CamPowerLock, Executive, KernelMode, FALSE, NULL);
+    if (g_CamActiveStreams > 0) {
+        g_CamActiveStreams--;
+    }
+    if (g_CamActiveStreams == 0 && g_CamHwPowered) {
+        cam_sm8550_power_down();
+        g_CamHwPowered = FALSE;
+    }
+    KeReleaseMutex(&g_CamPowerLock, FALSE);
 }
 
 static VOID CamFrameDpc(PKDPC Dpc, PVOID DeferredContext, PVOID Arg1, PVOID Arg2)
@@ -287,7 +343,7 @@ static VOID CamProbeHardware(VOID)
 
     (VOID)RtlStringCbPrintfA(
         logBuf, sizeof(logBuf),
-        "=== WinQcomCamera v4.3.0 (SM8550 Titan780 Real HW MIPI CSI-2 AVStream Rear S5KJN1 + Front OV32D40) ===\r\n"
+        "=== WinQcomCamera v4.4.3 (SM8550 Titan780 Real HW MIPI CSI-2 AVStream Rear S5KJN1 + Front OV32D40) ===\r\n"
         "RPMH_MASK=0x%08x MMCX_HLVL=%u MXC_HLVL=%u\r\n"
         "GCC_BCR=0x%08x GCC_CAM_AHB=0x%08x GCC_CAM_XO=0x%08x GCC_HF_AXI=0x%08x\r\n"
         "TITAN_GDSC=0x%08x TITAN_CFG=0x%08x PLL0_MODE=0x%08x PLL2_MODE=0x%08x CCI_37M5=%u\r\n"
@@ -311,7 +367,18 @@ static VOID CamProbeHardware(VOID)
         rearOk ? 1u : 0u, g_CamBringup.rear_id, g_CamBringup.rear_err,
         frontOk ? 1u : 0u, g_CamBringup.front_id, g_CamBringup.front_err);
     CamWriteFileStr(L"\\??\\C:\\Users\\Public\\winsheng_cam.log", logBuf, FALSE);
-    CamWriteFileStr(L"\\??\\D:\\WinShengDiag\\cam_live.log", logBuf, FALSE);
+
+    /* Put sensors into RESET_N LOW + gate external MCLK2/MCLK4 while idle (100% MMNOC/GDSC safe!) */
+    KeWaitForSingleObject(&g_CamPowerLock, Executive, KernelMode, FALSE, NULL);
+    if (g_CamActiveStreams == 0) {
+        cam_sm8550_power_down();
+        g_CamHwPowered = FALSE;
+        CamWriteFileStr(L"\\??\\C:\\Users\\Public\\winsheng_cam.log",
+                        "CAM_IDLE_STATE: sensors=RESET_N_LOW mclk=OFF (bus-safe)\r\n", TRUE);
+    } else {
+        g_CamHwPowered = TRUE;
+    }
+    KeReleaseMutex(&g_CamPowerLock, FALSE);
 
     if (g_CamHwReadyInit) {
         KeSetEvent(&g_CamHwReadyEvt, IO_NO_INCREMENT, FALSE);
@@ -356,6 +423,7 @@ static NTSTATUS CamPinClose(PKSPIN Pin, PIRP Irp)
             cam_stream_hw_stop(ctx->Hw);
             KeFlushQueuedDpcs();
             CamLogStreamState("CLOSE", ctx->Hw);
+            CamPowerRelease();
         }
         ExFreePoolWithTag(ctx, CAM_POOL_TAG);
         Pin->Context = NULL;
@@ -376,6 +444,9 @@ static NTSTATUS CamPinSetDeviceState(PKSPIN Pin, KSSTATE ToState, KSSTATE FromSt
             to.QuadPart = -80000000LL; /* wait up to 8s for HW probe */
             (VOID)KeWaitForSingleObject(&g_CamHwReadyEvt, Executive, KernelMode, FALSE, &to);
         }
+        if (!CamPowerAcquire()) {
+            return STATUS_DEVICE_NOT_READY;
+        }
         ctx->DeliveredFrames = 0;
         ctx->Hw->active_pin = Pin;
         ctx->Running = TRUE;
@@ -387,6 +458,7 @@ static NTSTATUS CamPinSetDeviceState(PKSPIN Pin, KSSTATE ToState, KSSTATE FromSt
         cam_stream_hw_stop(ctx->Hw);
         KeFlushQueuedDpcs();
         CamLogStreamState("STOP", ctx->Hw);
+        CamPowerRelease();
     }
     return STATUS_SUCCESS;
 }
@@ -642,6 +714,58 @@ static VOID CamConnectCsidIrqs(PCM_RESOURCE_LIST Translated)
     }
 }
 
+static VOID CamDisconnectCsidIrqs(VOID)
+{
+    for (int i = 0; i < 2; i++) {
+        if (g_CamStream[i].streaming) {
+            g_CamStream[i].active_pin = NULL;
+            cam_stream_hw_stop(&g_CamStream[i]);
+        }
+        if (g_CamStream[i].irq_obj) {
+            IoDisconnectInterrupt(g_CamStream[i].irq_obj);
+            g_CamStream[i].irq_obj = NULL;
+        }
+    }
+    KeFlushQueuedDpcs();
+}
+
+static VOID CamDeviceStop(PKSDEVICE Device, PIRP Irp)
+{
+    UNREFERENCED_PARAMETER(Device);
+    UNREFERENCED_PARAMETER(Irp);
+    CamDisconnectCsidIrqs();
+    if (g_CamHwReadyInit) {
+        KeWaitForSingleObject(&g_CamPowerLock, Executive, KernelMode, FALSE, NULL);
+        if (g_CamHwPowered) {
+            cam_sm8550_power_down();
+            g_CamHwPowered = FALSE;
+        }
+        g_CamActiveStreams = 0;
+        KeReleaseMutex(&g_CamPowerLock, FALSE);
+    }
+    CamUnmapStreamingMmio();
+}
+
+static VOID CamDeviceSetPower(PKSDEVICE Device, PIRP Irp, DEVICE_POWER_STATE To, DEVICE_POWER_STATE From)
+{
+    UNREFERENCED_PARAMETER(Device);
+    UNREFERENCED_PARAMETER(Irp);
+    UNREFERENCED_PARAMETER(From);
+    if (To != PowerDeviceD0 && g_CamHwReadyInit) {
+        for (int i = 0; i < 2; i++) {
+            if (g_CamStream[i].streaming) {
+                cam_stream_hw_stop(&g_CamStream[i]);
+            }
+        }
+        KeWaitForSingleObject(&g_CamPowerLock, Executive, KernelMode, FALSE, NULL);
+        if (g_CamHwPowered) {
+            cam_sm8550_power_down();
+            g_CamHwPowered = FALSE;
+        }
+        KeReleaseMutex(&g_CamPowerLock, FALSE);
+    }
+}
+
 static NTSTATUS CamDeviceStart(PKSDEVICE Device, PIRP Irp,
                                PCM_RESOURCE_LIST TranslatedResourceList,
                                PCM_RESOURCE_LIST UntranslatedResourceList)
@@ -652,6 +776,7 @@ static NTSTATUS CamDeviceStart(PKSDEVICE Device, PIRP Irp,
 
     if (InterlockedCompareExchange(&g_CamHwReadyInit, 1, 0) == 0) {
         KeInitializeEvent(&g_CamHwReadyEvt, NotificationEvent, FALSE);
+        KeInitializeMutex(&g_CamPowerLock, 0U);
         RtlZeroMemory(g_CamStream, sizeof(g_CamStream));
     }
 
@@ -667,19 +792,19 @@ static NTSTATUS CamDeviceStart(PKSDEVICE Device, PIRP Irp,
 }
 
 static const KSDEVICE_DISPATCH g_CamDeviceDispatch = {
-    NULL,
-    CamDeviceStart,
-    NULL,
-    NULL,
-    NULL,
-    NULL,
-    NULL,
-    NULL,
-    NULL,
-    NULL,
-    NULL,
-    NULL,
-    NULL
+    NULL,             /* Add */
+    CamDeviceStart,   /* Start */
+    NULL,             /* PostStart */
+    NULL,             /* QueryStop */
+    NULL,             /* CancelStop */
+    CamDeviceStop,    /* Stop */
+    NULL,             /* QueryRemove */
+    NULL,             /* CancelRemove */
+    CamDeviceStop,    /* Remove */
+    NULL,             /* QueryCapabilities */
+    CamDeviceStop,    /* SurpriseRemoval */
+    NULL,             /* QueryPower */
+    CamDeviceSetPower /* SetPower */
 };
 
 static const KSDEVICE_DESCRIPTOR g_CamDeviceDesc = {
