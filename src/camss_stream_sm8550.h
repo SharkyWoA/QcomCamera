@@ -176,23 +176,136 @@ static void cam_csiphy8550_disable(volatile uint8_t *phy) {
     cam_wr32(phy, CSIPHY8550_CMN_CTRL(6), 0U);
 }
 
+static void cam_dcache_clean_inv(const void *addr, size_t len) {
+    if (!addr || len == 0U) return;
+    uintptr_t p   = (uintptr_t)addr & ~(uintptr_t)63U;
+    uintptr_t end = (uintptr_t)addr + len;
+    for (; p < end; p += 64U) {
+#if defined(_MSC_VER) && !defined(__clang__)
+        __dc("civac", (void *)p);
+#else
+        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+#endif
+    }
+    __dsb(_ARM64_BARRIER_SY);
+}
+
+/* Ensure apps_smmu (0x15000000) allows CAMSS SID 0x800 mask 0x20 (sheng.dts: iommus = <0x39 0x800 0x20>)
+ * via an identity-bypass context bank, matching QcomAudio's proven apps_smmu bypass. */
+static uint32_t g_CamSmmuCb = 0xFFFFFFFFU;
+static void cam_smmu_ensure_bypass(void) {
+    if (g_CamSmmuCb != 0xFFFFFFFFU) return;
+    PHYSICAL_ADDRESS pa;
+    pa.QuadPart = 0x15000000LL;
+    const SIZE_T smmuSz = 0x00100000U;
+    volatile uint8_t *smmu = (volatile uint8_t *)MmMapIoSpaceEx(pa, smmuSz, PAGE_READWRITE | PAGE_NOCACHE);
+    if (!smmu) return;
+
+    uint32_t scr0  = cam_rd32(smmu, 0x000U);
+    uint32_t sidr0 = cam_rd32(smmu, 0x020U);
+    uint32_t sidr1 = cam_rd32(smmu, 0x024U);
+    if ((scr0 & 1U) == 0U) {
+        /* Global SMMU client bypass active */
+        g_CamSmmuCb = 0xFFFFFFFEU;
+        MmUnmapIoSpace((PVOID)smmu, smmuSz);
+        return;
+    }
+    uint32_t pgSize  = (sidr1 & (1U << 31)) ? 0x10000U : 0x1000U;
+    uint32_t numPage = 1U << (((sidr1 >> 28) & 7U) + 1U);
+    uint32_t numCb   = sidr1 & 0xFFU;
+    uint32_t numSmr  = sidr0 & 0xFFU;
+    if (numSmr > 128U) numSmr = 128U;
+    uint32_t cbBase  = numPage * pgSize;
+    if (cbBase + pgSize > smmuSz || numCb < 10U) {
+        MmUnmapIoSpace((PVOID)smmu, smmuSz);
+        return;
+    }
+
+    uint32_t cbUsedMask[8] = { 0 };
+    uint32_t freeSmr = 0xFFFFFFFFU;
+    for (uint32_t i = 0U; i < numSmr; i++) {
+        uint32_t smr  = cam_rd32(smmu, 0x0800U + 4U * i);
+        uint32_t s2cr = cam_rd32(smmu, 0x0C00U + 4U * i);
+        if (smr & 0x80000000U) {
+            uint32_t id   = smr & 0x7FFFU;
+            uint32_t mask = (smr >> 16) & 0x7FFFU;
+            if (((0x0800U ^ id) & ~(mask | 0x0020U)) == 0U) {
+                /* CAMSS SID 0x800/0x820 already mapped */
+                g_CamSmmuCb = 0xFFFFFFFDU;
+                MmUnmapIoSpace((PVOID)smmu, smmuSz);
+                return;
+            }
+            if (((s2cr >> 16) & 3U) == 0U) {
+                uint32_t cb = s2cr & 0xFFU;
+                cbUsedMask[cb >> 5] |= (1U << (cb & 31U));
+            }
+        } else if (smr == 0U && s2cr == 0x00020000U && freeSmr == 0xFFFFFFFFU) {
+            freeSmr = i;
+        }
+    }
+    if (freeSmr == 0xFFFFFFFFU) {
+        MmUnmapIoSpace((PVOID)smmu, smmuSz);
+        return;
+    }
+
+    uint32_t cbIdx = 0xFFFFFFFFU;
+    for (INT32 c = (INT32)numCb - 3; c >= 8; c--) {
+        uint32_t uc = (uint32_t)c;
+        if (cbBase + (uc + 1U) * pgSize > smmuSz) continue;
+        if (cbUsedMask[uc >> 5] & (1U << (uc & 31U))) continue;
+        uint32_t sctlr = cam_rd32(smmu, cbBase + uc * pgSize + 0x00U);
+        uint32_t fsr   = cam_rd32(smmu, cbBase + uc * pgSize + 0x58U);
+        uint32_t cbar  = cam_rd32(smmu, pgSize + 4U * uc);
+        uint32_t cba2r = cam_rd32(smmu, pgSize + 0x800U + 4U * uc);
+        if ((sctlr & 0x61U) == 0U && (fsr & ~0x400U) == 0U &&
+            ((cbar == 0U && cba2r == 0U) || (cbar == 0x0001F300U && cba2r == 1U))) {
+            cbIdx = uc;
+            break;
+        }
+    }
+    if (cbIdx != 0xFFFFFFFFU) {
+        uint32_t cbOff = cbBase + cbIdx * pgSize;
+        cam_wr32(smmu, cbOff + 0x000U, 0U);
+        cam_wr32(smmu, pgSize + 0x800U + 4U * cbIdx, 0x00000001U);
+        cam_wr32(smmu, pgSize + 0x000U + 4U * cbIdx, 0x0001F300U);
+        cam_wr32(smmu, cbOff + 0x010U, 0x00000060U);
+        cam_wr32(smmu, cbOff + 0x020U, 0U); cam_wr32(smmu, cbOff + 0x024U, 0U);
+        cam_wr32(smmu, cbOff + 0x028U, 0U); cam_wr32(smmu, cbOff + 0x02CU, 0U);
+        cam_wr32(smmu, cbOff + 0x030U, 0x80A000A0U);
+        cam_wr32(smmu, cbOff + 0x034U, 0U); cam_wr32(smmu, cbOff + 0x038U, 0U); cam_wr32(smmu, cbOff + 0x03CU, 0U);
+        cam_wr32(smmu, cbOff + 0x000U, 0x0A5F00E0U);
+        cam_wr32(smmu, 0x0C00U + 4U * freeSmr, cbIdx);
+        cam_wr32(smmu, 0x0800U + 4U * freeSmr, 0x80000000U | (0x0020U << 16) | 0x0800U);
+        cam_wr32(smmu, 0x070U, 0U); /* TLBSYNC */
+        for (uint32_t t = 0; t < 1000U; t++) {
+            if ((cam_rd32(smmu, 0x074U) & 1U) == 0U) break;
+            KeStallExecutionProcessor(10U);
+        }
+        g_CamSmmuCb = cbIdx;
+    }
+    MmUnmapIoSpace((PVOID)smmu, smmuSz);
+}
+
 static BOOLEAN cam_stream_alloc_dma(CAM_STREAM_HW *hw) {
     if (hw->dma_va[0] && hw->dma_va[1]) return TRUE;
     uint32_t sz = (hw->raw_bytes + 4095U) & ~4095U;
     PHYSICAL_ADDRESS lo, hi, bd;
     lo.QuadPart = 0;
-    hi.QuadPart = 0x00000000FFFFFFFFLL; /* 32-bit PA so (pa >> 8) fits 32-bit VFE_BUS_WM_IMAGE_ADDR */
+    /* VFE_BUS_WM_IMAGE_ADDR stores (pa >> 8) as 32-bit -> supports full 40-bit PA (1 TB)!
+     * Restricting to <4GB (0xFFFFFFFF) fails on 8/12GB SM8550 because low 2GB DRAM is crowded. */
+    hi.QuadPart = 0x000000FFFFFFFFFFLL;
     bd.QuadPart = 0;
     for (int i = 0; i < 2; i++) {
         if (!hw->dma_va[i]) {
             PVOID va = MmAllocateContiguousMemorySpecifyCache(sz, lo, hi, bd, MmCached);
             if (!va) return FALSE;
             uint64_t pa = (uint64_t)MmGetPhysicalAddress(va).QuadPart;
-            if (!pa || (pa & 0xFFULL) || pa + sz > 0x100000000ULL) {
+            if (!pa || (pa & 0xFFULL) || pa + sz > 0x0000010000000000ULL) {
                 MmFreeContiguousMemorySpecifyCache(va, sz, MmCached);
                 return FALSE;
             }
             RtlZeroMemory(va, sz);
+            cam_dcache_clean_inv(va, sz);
             hw->dma_va[i] = (uint8_t *)va;
             hw->dma_pa[i] = pa;
         }
@@ -208,6 +321,7 @@ static BOOLEAN cam_stream_hw_start(CAM_STREAM_HW *hw) {
         InterlockedExchange(&hw->streaming, 0);
         return FALSE;
     }
+    cam_smmu_ensure_bypass();
 
     hw->active_buf    = 0U;
     hw->ready_buf     = 0U;
@@ -284,6 +398,7 @@ static BOOLEAN cam_stream_hw_start(CAM_STREAM_HW *hw) {
     cam_wr32(csid, CSID780_RUP_AUP_CMD, CSID780_RUP_AUP_RDI0);
 
     /* 4. Program sensor mode & stream-on over CCI0_M1 (Rear S5KJN1) or CCI1_M1 (Front OV32D40) */
+    (void)cam_cci2_reset_init(hw->cci_va, 1U);
     if (hw->cam_idx == 0U) {
         /* Exact s5kjn1.c::__s5kjn1_start_stream */
         (void)cam_cci2_write_reg(hw->cci_va, 1U, 0x10U, 0x6028U, 0x4000U, 2U);

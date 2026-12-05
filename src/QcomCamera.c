@@ -104,10 +104,10 @@ static VOID CamLogStreamState(PCSTR Ev, CAM_STREAM_HW *hw)
     if (!hw) return;
     if (NT_SUCCESS(RtlStringCbPrintfA(
             line, sizeof(line),
-            "[CAM_STREAM] %s cam=%u csid_ver=0x%08x wr_ok=%u wr_err=0x%08x isr=%u hw_frames=%u rx_irq=0x%08x rdi_irq=0x%08x pa0=0x%08x raw=0x%08x_%08x\r\n",
-            Ev, hw->cam_idx, hw->csid_ver, hw->sensor_wr_ok, hw->sensor_wr_err,
+            "[CAM_STREAM] %s cam=%u csid_ver=0x%08x smmu_cb=0x%x wr_ok=%u wr_err=0x%08x isr=%u hw_frames=%u rx_irq=0x%08x rdi_irq=0x%08x pa0=0x%llx raw=0x%08x_%08x\r\n",
+            Ev, hw->cam_idx, hw->csid_ver, g_CamSmmuCb, hw->sensor_wr_ok, hw->sensor_wr_err,
             hw->isr_count, hw->hw_frames, hw->rx_irq_last, hw->rdi_irq_last,
-            (uint32_t)hw->dma_pa[0], b0, b1))) {
+            (unsigned long long)hw->dma_pa[0], b0, b1))) {
         CamWriteFileStr(L"\\??\\C:\\Users\\Public\\winsheng_cam_stream.log", line, TRUE);
     }
 }
@@ -343,7 +343,7 @@ static VOID CamProbeHardware(VOID)
 
     (VOID)RtlStringCbPrintfA(
         logBuf, sizeof(logBuf),
-        "=== WinQcomCamera v4.4.3 (SM8550 Titan780 Real HW MIPI CSI-2 AVStream Rear S5KJN1 + Front OV32D40) ===\r\n"
+        "=== WinQcomCamera v4.4.4 (SM8550 Titan780 Real HW MIPI CSI-2 AVStream 40-bit DMA + SMMU Bypass + Cache-Coherent Rear S5KJN1 + Front OV32D40) ===\r\n"
         "RPMH_MASK=0x%08x MMCX_HLVL=%u MXC_HLVL=%u\r\n"
         "GCC_BCR=0x%08x GCC_CAM_AHB=0x%08x GCC_CAM_XO=0x%08x GCC_HF_AXI=0x%08x\r\n"
         "TITAN_GDSC=0x%08x TITAN_CFG=0x%08x PLL0_MODE=0x%08x PLL2_MODE=0x%08x CCI_37M5=%u\r\n"
@@ -450,8 +450,14 @@ static NTSTATUS CamPinSetDeviceState(PKSPIN Pin, KSSTATE ToState, KSSTATE FromSt
         ctx->DeliveredFrames = 0;
         ctx->Hw->active_pin = Pin;
         ctx->Running = TRUE;
-        (VOID)cam_stream_hw_start(ctx->Hw);
-        CamLogStreamState("START", ctx->Hw);
+        BOOLEAN started = cam_stream_hw_start(ctx->Hw);
+        CamLogStreamState(started ? "START" : "START_FAIL", ctx->Hw);
+        if (!started) {
+            ctx->Running = FALSE;
+            ctx->Hw->active_pin = NULL;
+            CamPowerRelease();
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
     } else if (ToState != KSSTATE_RUN && ctx->Running) {
         ctx->Running = FALSE;
         ctx->Hw->active_pin = NULL;
@@ -484,6 +490,7 @@ static NTSTATUS CamPinProcess(PKSPIN Pin)
     if (!leading) return STATUS_PENDING;
 
     if (leading->OffsetOut.Remaining >= CAM_NV12_SIZE && leading->OffsetOut.Data != NULL) {
+        cam_dcache_clean_inv(hw->dma_va[ridx], hw->raw_bytes);
         cam_debayer_raw10_to_nv12(
             hw->dma_va[ridx], hw->raw_w, hw->raw_h, hw->raw_stride,
             hw->bayer_fmt, (uint8_t *)leading->OffsetOut.Data, CAM_WIDTH, CAM_HEIGHT);
