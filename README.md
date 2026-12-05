@@ -1,5 +1,8 @@
 # QcomCamera
 
+> [!CAUTION]
+> **分发声明：请勿将本项目及其发布文件发布或转载至酷安，严禁使用任何中国的网盘进行分发。**
+
 Qualcomm SM8550 Titan 780 CAMSS / CSIPHY / CCI MIPI CSI-2 AVStream dual-camera driver (`QcomCamera.inf`, v4.4.3) for Windows 11 ARM64 on Xiaomi Pad 6S Pro (`sheng`).
 
 ## Contents
